@@ -7,6 +7,8 @@ from app.dependencies import CurrentUser, DBSession, require_roles
 from app.models.user import UserRole
 from app.schemas.auth import (
     CreateStaffUserRequest,
+    DeleteAccountRequest,
+    DeleteAccountResponse,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
     LoginRequest,
@@ -102,6 +104,27 @@ async def refresh(body: RefreshTokenRequest, db: DBSession):
 async def logout(body: LogoutRequest, db: DBSession, _: CurrentUser):
     svc = AuthService(db)
     await svc.logout(body.refresh_token)
+
+
+@router.post(
+    "/delete-account",
+    response_model=DeleteAccountResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete own patient account (Google Play User Data policy)",
+)
+@limiter.limit("10/minute")
+async def delete_account(
+    request: Request,
+    body: DeleteAccountRequest,
+    current_user: CurrentUser,
+    db: DBSession,
+):
+    svc = AuthService(db)
+    await svc.delete_patient_account(
+        user=current_user,
+        password=body.password,
+    )
+    return DeleteAccountResponse()
 
 
 @router.get(

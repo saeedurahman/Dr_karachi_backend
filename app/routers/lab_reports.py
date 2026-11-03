@@ -357,6 +357,16 @@ async def access_lab_report(
         )
 
     storage = get_storage()
+    if report.patient_id:
+        patient_res = await db.execute(select(User).where(User.id == report.patient_id))
+        patient = patient_res.scalar_one_or_none()
+        if patient and (patient.deleted_at is not None or not patient.is_active):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Report not found.",
+                headers=headers,
+            )
+
     presigned_url = storage.generate_presigned_url(report.file_path, expires_in=600)
 
     return RedirectResponse(

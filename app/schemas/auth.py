@@ -42,6 +42,14 @@ class LogoutRequest(BaseModel):
     refresh_token: str
 
 
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class DeleteAccountResponse(BaseModel):
+    message: str = "Account deleted successfully."
+
+
 class CreateStaffUserRequest(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=255)
     phone: str = Field(..., pattern=r"^\+?[0-9]{10,15}$")

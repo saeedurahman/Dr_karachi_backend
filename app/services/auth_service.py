@@ -17,16 +17,23 @@ from datetime import UTC, datetime, timedelta
 from fastapi import HTTPException, status
 from jose import JWTError
 from loguru import logger
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.appointment import Appointment
-from app.models.lab_booking import LabBooking
-from app.models.order import Order
+from app.models.appointment import Appointment, AppointmentStatus
+from app.models.cart import CartItem
+from app.models.lab_booking import LabBooking, LabBookingStatus
+from app.models.lab_report import LabReport
+from app.models.notification import NotificationEventType
+from app.models.order import Order, OrderItem, OrderStatus
 from app.models.password_reset_otp import PasswordResetOtp
+from app.models.product import BranchStock
 from app.models.refresh_token import RefreshToken
 from app.models.user import User, UserRole
+from app.models.whatsapp_broadcast import BroadcastRecipientStatus, WhatsAppBroadcastRecipient
+from app.models.whatsapp_consent import WhatsAppConsent
+from app.services.notification_service import emit_event
 from app.services.whatsapp.sender import SafeSender
 from app.utils.phone import normalize_phone_number
 from app.utils.security import (
@@ -559,4 +566,230 @@ class AuthService:
         )
 
         return user
+
+    # ── Patient Account Deletion ──────────────────────────────────────────────
+    async def delete_patient_account(
+        self,
+        user: User,
+        password: str,
+    ) -> None:
+        """
+        Delete patient account following Google Play User Data policy.
+        Patients only (staff/doctor/admin blocked with 403).
+        Anonymizes PII, retains historical medical/financial records, cancels
+        safe pending records with stock/slot release, and revokes all tokens.
+        """
+        # 1. Role verification: patients only
+        if user.role != UserRole.patient:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only patient accounts can be deleted via this endpoint. Staff and administrative accounts must contact a system administrator.",
+            )
+
+        # 2. Verify password (generic 400 on mismatch)
+        if not verify_password(password, user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Incorrect password.",
+            )
+
+        # 3. Check for in-progress orders or lab bookings that block deletion (409 Conflict)
+        # Orders: block if out_for_delivery or processing
+        orders_stmt = select(Order).where(Order.patient_id == user.id)
+        orders = (await self.db.execute(orders_stmt)).scalars().all()
+        in_progress_orders = [
+            o for o in orders if o.status in (OrderStatus.out_for_delivery, OrderStatus.processing)
+        ]
+        if in_progress_orders:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete account while you have an order in progress (e.g. out for delivery). Please wait until the order is delivered or contact support.",
+            )
+
+        # Lab bookings: block if sample_collected (already being processed in the lab)
+        bookings_stmt = select(LabBooking).where(LabBooking.patient_id == user.id)
+        bookings = (await self.db.execute(bookings_stmt)).scalars().all()
+        in_progress_bookings = [
+            b for b in bookings if b.status == LabBookingStatus.sample_collected
+        ]
+        if in_progress_bookings:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete account while a lab booking is already being processed. Please wait until your test is complete or contact support.",
+            )
+
+        now_utc = datetime.now(UTC)
+
+        # 4. Cancel user's pending orders and release reserved branch stock
+        for order in orders:
+            if order.status in (OrderStatus.pending, OrderStatus.confirmed):
+                order.status = OrderStatus.cancelled
+                order.notes = (
+                    f"{order.notes}\n[Cancelled: Account deleted by patient]"
+                    if order.notes
+                    else "[Cancelled: Account deleted by patient]"
+                )
+                if order.branch_id:
+                    items_stmt = select(OrderItem).where(OrderItem.order_id == order.id)
+                    items = (await self.db.execute(items_stmt)).scalars().all()
+                    for item in items:
+                        if item.product_id:
+                            bs_stmt = select(BranchStock).where(
+                                BranchStock.product_id == item.product_id,
+                                BranchStock.branch_id == order.branch_id,
+                            )
+                            bs = (await self.db.execute(bs_stmt)).scalar_one_or_none()
+                            if bs:
+                                bs.stock += item.quantity
+
+                await emit_event(
+                    db=self.db,
+                    event_type=NotificationEventType.order_status_changed,
+                    payload={
+                        "order_id": str(order.id),
+                        "new_status": OrderStatus.cancelled.value,
+                        "patient_id": str(order.patient_id),
+                        "reason": "Account deleted by patient",
+                    },
+                    user_id=order.patient_id,
+                    delivery_channel="whatsapp",
+                )
+
+        # 5. Cancel user's pending lab bookings
+        for booking in bookings:
+            if booking.status in (LabBookingStatus.pending, LabBookingStatus.confirmed):
+                booking.status = LabBookingStatus.cancelled
+                booking.notes = (
+                    f"{booking.notes}\n[Cancelled: Account deleted by patient]"
+                    if booking.notes
+                    else "[Cancelled: Account deleted by patient]"
+                )
+
+        # 6. Cancel user's active/future appointments and release appointment slots
+        appts_stmt = select(Appointment).where(
+            Appointment.patient_id == user.id,
+            Appointment.status.in_([AppointmentStatus.pending, AppointmentStatus.confirmed]),
+        )
+        appointments = (await self.db.execute(appts_stmt)).scalars().all()
+        for appt in appointments:
+            appt.status = AppointmentStatus.cancelled
+            appt.cancellation_reason = "Account deleted by patient"
+            appt.updated_at = now_utc
+            await emit_event(
+                db=self.db,
+                event_type=NotificationEventType.appointment_cancelled,
+                payload={
+                    "appointment_id": str(appt.id),
+                    "patient_id": str(appt.patient_id),
+                    "reason": "Account deleted by patient",
+                },
+                user_id=appt.patient_id,
+                delivery_channel="whatsapp",
+            )
+
+        # 7. Anonymize user & deactivate (soft-delete)
+        raw_old_phone = user.phone
+        try:
+            clean_old_phone = normalize_phone_number(raw_old_phone)
+        except Exception:
+            clean_old_phone = re.sub(r"[^\d]", "", str(raw_old_phone or ""))
+
+        tombstone_phone = f"del_{user.id.hex[:16]}"
+
+        user.full_name = "Deleted User"
+        user.phone = tombstone_phone
+        user.email = None
+        user.hashed_password = hash_password(secrets.token_urlsafe(32))
+        user.is_active = False
+        user.soft_delete()
+        user.branch_id = None
+
+        # 8. Clear direct PII / active cart data
+        await self.db.execute(delete(CartItem).where(CartItem.user_id == user.id))
+
+        # 9. WhatsApp opt-out & remove from broadcast queues
+        consent_stmt = select(WhatsAppConsent).where(
+            or_(
+                WhatsAppConsent.phone == clean_old_phone,
+                WhatsAppConsent.phone == raw_old_phone,
+                WhatsAppConsent.user_id == user.id,
+            )
+        )
+        consents = (await self.db.execute(consent_stmt)).scalars().all()
+        if consents:
+            for c in consents:
+                c.marketing_opt_in = False
+                c.transactional_opt_in = False
+                c.opt_out_at = now_utc
+                c.user_id = None
+                hist = list(c.history or [])
+                hist.append({
+                    "at": now_utc.isoformat(),
+                    "action": "account_deletion_opt_out",
+                    "source": "account_deletion",
+                })
+                c.history = hist
+        elif clean_old_phone:
+            c = WhatsAppConsent(
+                phone=clean_old_phone,
+                user_id=None,
+                transactional_opt_in=False,
+                marketing_opt_in=False,
+                opt_out_at=now_utc,
+                history=[{
+                    "at": now_utc.isoformat(),
+                    "action": "account_deletion_opt_out",
+                    "source": "account_deletion",
+                }],
+            )
+            self.db.add(c)
+
+        await self.db.execute(
+            delete(WhatsAppBroadcastRecipient).where(
+                or_(
+                    WhatsAppBroadcastRecipient.user_id == user.id,
+                    WhatsAppBroadcastRecipient.phone == clean_old_phone,
+                    WhatsAppBroadcastRecipient.phone == raw_old_phone,
+                ),
+                WhatsAppBroadcastRecipient.status == BroadcastRecipientStatus.pending,
+            )
+        )
+
+        # 10. Revoke ALL refresh tokens
+        await self.db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now_utc)
+        )
+
+        # 11. Invalidate any outstanding password-reset OTPs/tokens
+        await self.db.execute(
+            update(PasswordResetOtp)
+            .where(
+                or_(
+                    PasswordResetOtp.user_id == user.id,
+                    PasswordResetOtp.phone == clean_old_phone,
+                    PasswordResetOtp.phone == raw_old_phone,
+                ),
+                PasswordResetOtp.used_at.is_(None),
+            )
+            .values(used_at=now_utc)
+        )
+
+        # 12. Ensure lab reports are not accessible by the old account
+        await self.db.execute(
+            update(LabReport)
+            .where(LabReport.patient_id == user.id)
+            .values(is_visible=False)
+        )
+
+        # 13. Flush & Commit
+        await self.db.commit()
+
+        # 14. Audit log line (user id, timestamp, never the password)
+        logger.info(
+            "ACCOUNT_DELETION_AUDIT | user_id={} timestamp={}",
+            user.id,
+            now_utc.isoformat(),
+        )
 
