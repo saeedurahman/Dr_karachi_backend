@@ -36,11 +36,13 @@ from app.models.whatsapp_broadcast import (
     WhatsAppBroadcast,
     WhatsAppBroadcastRecipient,
 )
+from app.models.whatsapp_coexistence import WhatsAppCoexistenceStatus
 from app.models.whatsapp_consent import WhatsAppConsent
 from app.models.whatsapp_conversation import ConversationMode, WhatsAppConversation
 from app.models.whatsapp_message import (
     WhatsAppMessage,
     WhatsAppMessageDirection,
+    WhatsAppMessageSource,
     WhatsAppMessageStatus,
     WhatsAppMessageType,
 )
@@ -82,11 +84,13 @@ __all__ = [
     "ReviewTargetType",
     "User",
     "UserRole",
+    "WhatsAppCoexistenceStatus",
     "WhatsAppConsent",
     "ConversationMode",
     "WhatsAppConversation",
     "WhatsAppMessage",
     "WhatsAppMessageDirection",
+    "WhatsAppMessageSource",
     "WhatsAppMessageStatus",
     "WhatsAppMessageType",
     "BroadcastStatus",

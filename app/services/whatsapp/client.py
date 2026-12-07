@@ -416,6 +416,29 @@ class WhatsAppClient:
         }
         return await self._post_messages_endpoint(payload, log_context)
 
+    async def request_smb_sync(self, sync_type: str) -> str:
+        """Ask Meta to start a coexistence sync (POST /<phone_number_id>/smb_app_data).
+
+        Meta allows each sync_type ONCE per onboarding, within 24 hours of it.
+        The data itself arrives later on the webhook.
+
+        Args:
+            sync_type: "smb_app_state_sync" (contacts) or "history".
+
+        Returns:
+            Meta's request_id (quote it to Meta support).
+        """
+        if not self.phone_number_id:
+            raise WhatsAppClientError("WHATSAPP_PHONE_NUMBER_ID is not configured.")
+
+        response_data = await self._execute_with_retry(
+            "POST",
+            f"{self.base_url}/smb_app_data",
+            {"messaging_product": "whatsapp", "sync_type": sync_type},
+            {"type": f"smb_app_data:{sync_type}"},
+        )
+        return str(response_data.get("request_id", ""))
+
     async def mark_as_read(self, message_id: str) -> bool:
         """Mark an incoming WhatsApp message as read.
 

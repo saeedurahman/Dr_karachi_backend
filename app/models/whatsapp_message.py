@@ -39,6 +39,16 @@ class WhatsAppMessageStatus(str, enum.Enum):
     failed = "failed"
 
 
+class WhatsAppMessageSource(str, enum.Enum):
+    """Origin of a row that did not go through the Cloud API (coexistence).
+
+    A NULL source means a normal Cloud API message.
+    """
+
+    business_app = "business_app"
+    history = "history"
+
+
 class WhatsAppMessage(TimestampMixin, Base):
     """Log entry for an outbound or inbound WhatsApp message."""
 
@@ -90,6 +100,12 @@ class WhatsAppMessage(TimestampMixin, Base):
             values_callable=lambda x: [e.value for e in x],
         ),
         nullable=False,
+    )
+
+    # WhatsAppMessageSource value; NULL for Cloud API traffic
+    source: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
     )
 
     template_name: Mapped[str | None] = mapped_column(

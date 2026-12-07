@@ -3,11 +3,21 @@ WhatsApp Cloud API webhook router — /api/v1/webhooks/whatsapp
 
 Endpoints (public, no auth, not rate-limited — Meta must always reach them):
   GET  /  → Meta verification handshake (hub.* query params)
-  POST /  → Event receiver (X-Hub-Signature-256 verified); events are only logged for now
+  POST /  → Event receiver (X-Hub-Signature-256 verified)
+
+Webhook fields that must be subscribed on the Meta app
+(App Dashboard → WhatsApp → Configuration → Webhook fields):
+  messages            → inbound customer messages and delivery statuses
+  smb_message_echoes  → messages staff send from the WhatsApp Business app
+  history             → chat history sync after coexistence onboarding
+  smb_app_state_sync  → Business app contact sync / updates
+  account_update      → coexistence connect / disconnect events
+The last four are handled by app/services/whatsapp/coexistence_service.py.
 """
 import hashlib
 import hmac
 import logging
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
@@ -16,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.services.whatsapp.auto_reply_service import AutoReplyService
+from app.services.whatsapp.coexistence_service import COEXISTENCE_FIELDS, CoexistenceService
 from app.services.whatsapp.keyword_handler import handle_inbound_keyword
 from app.services.whatsapp.message_log_service import MessageLogService
 
@@ -66,6 +77,18 @@ async def receive_webhook(
             for change in entry.get("changes", []):
                 value = change.get("value", {})
 
+                # Coexistence events never reach the auto-reply / consent path below
+                field = change.get("field")
+                if isinstance(field, str) and field in COEXISTENCE_FIELDS:
+                    await CoexistenceService.handle_change(db, field, value, entry)
+                    continue
+
+                # History sync media follow-ups arrive on "messages" and can be from
+                # our own number: those are not customer messages
+                metadata = value.get("metadata")
+                display_phone = metadata.get("display_phone_number") if isinstance(metadata, dict) else None
+                business_phone = re.sub(r"\D", "", str(display_phone or ""))
+
                 # 1. Monotonic status updates from Meta
                 for st in value.get("statuses", []):
                     wamid = st.get("id")
@@ -100,6 +123,9 @@ async def receive_webhook(
                     wamid = msg.get("id")
                     from_phone = msg.get("from")
                     msg_type = msg.get("type", "text")
+
+                    if business_phone and str(from_phone) == business_phone:
+                        continue
 
                     if wamid and from_phone:
                         logger.info("WhatsApp incoming message id=%s from=%s type=%s", wamid, from_phone, msg_type)

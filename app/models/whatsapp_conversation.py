@@ -60,5 +60,15 @@ class WhatsAppConversation(TimestampMixin, Base):
         nullable=False,
     )
 
+    # Name saved for this number in the WhatsApp Business app (smb_app_state_sync).
+    # Display only: never creates a patient or a consent record.
+    contact_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Timestamp of the last applied contact sync event, to ignore stale redeliveries
+    contact_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     def __repr__(self) -> str:
         return f"<WhatsAppConversation phone={self.phone!r} mode={self.mode.value!r}>"
